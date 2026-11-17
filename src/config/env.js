@@ -80,6 +80,19 @@ module.exports = {
       .map((s) => s.trim())
       .filter(Boolean),
   },
+  apple: {
+    // Sign in with Apple: the audiences (app bundle ids, or Services ids for a
+    // website) whose identity tokens are accepted. Apple signs every token, so
+    // pinning the audience to our own app is all the configuration it needs —
+    // which is why it defaults to the iOS app's bundle id. Set it empty to
+    // turn Apple sign-in off.
+    clientIds: String(
+      process.env.APPLE_CLIENT_ID ?? "fun.pugbug.renewal-church-cafe"
+    )
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean),
+  },
   kreo: {
     // Sign in with Kreo (the church's people directory). The token is the
     // integration key a Kreo administrator issues; unset = Kreo sign-in off.

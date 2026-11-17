@@ -14,6 +14,7 @@ const {
   insertLink,
 } = require("../lib/googleAuth");
 const kreoAuth = require("../lib/kreoAuth");
+const appleAuth = require("../lib/appleAuth");
 
 const router = express.Router();
 
@@ -377,6 +378,114 @@ router.delete(
       req.user.id,
     ]);
     return res.json(await linkStatus(pool, req.user.id));
+  })
+);
+
+// ── Sign in with Apple ──────────────────────────────────────────────────────
+
+/** Like `requireGoogle`: Apple turned off, or no link table → 503. */
+const requireApple = asyncHandler(async (_req, res, next) => {
+  if (!appleAuth.appleSignInConfigured()) {
+    return res
+      .status(503)
+      .json({ error: "Apple sign-in is not configured on the server." });
+  }
+  if (!(await appleAuth.appleAccountsEnabled(getPool()))) {
+    return res.status(503).json({
+      error:
+        "Apple sign-in needs a database update first: run scripts/migration_apple_accounts.sql.",
+    });
+  }
+  return next();
+});
+
+// Public: whether to offer "Sign in with Apple".
+router.get(
+  "/apple/config",
+  asyncHandler(async (_req, res) => {
+    const enabled =
+      appleAuth.appleSignInConfigured() &&
+      (await appleAuth.appleAccountsEnabled(getPool()));
+    return res.json({ enabled });
+  })
+);
+
+/**
+ * Sign in (or sign up) with an Apple identity token. As for Google:
+ *  1. an Apple ID already linked → that app account;
+ *  2. an app account with the same email, which Apple has verified → link it
+ *     and sign in. A private relay address never matches an existing
+ *     account, so a hidden email always gets an account of its own;
+ *  3. otherwise a new parishioner account, linked from the start.
+ *
+ * Apple gives the person's name to the app only, on the first sign-in, so the
+ * app sends it as `name`. It is only used to name a new account.
+ */
+router.post(
+  "/apple",
+  requireApple,
+  asyncHandler(async (req, res) => {
+    const pool = getPool();
+    let profile;
+    try {
+      profile = await appleAuth.verifyAppleIdentityToken(
+        req.body?.identityToken
+      );
+    } catch (err) {
+      // Answered here: the error handler hides 5xx messages in production,
+      // and "Apple is unreachable" is worth showing.
+      if (!err.status) throw err;
+      return res.status(err.status).json({ error: err.message });
+    }
+
+    const link = await appleAuth.findLinkBySub(pool, profile.sub);
+    let userId = link?.user_id ?? null;
+    let status = 200;
+
+    if (!userId) {
+      if (!profile.email || !profile.emailVerified) {
+        return res
+          .status(400)
+          .json({ error: "This Apple ID did not share an email address." });
+      }
+      const [existing] = await pool.query(
+        "SELECT id FROM users WHERE email = ? LIMIT 1",
+        [profile.email]
+      );
+      try {
+        if (existing.length) {
+          userId = existing[0].id;
+          if (await appleAuth.findLinkByUser(pool, userId)) {
+            return res.status(409).json({
+              error:
+                "The account with this email is connected to a different Apple ID.",
+            });
+          }
+          await appleAuth.insertLink(pool, userId, profile);
+        } else {
+          const name =
+            typeof req.body?.name === "string" ? req.body.name.trim() : "";
+          userId = await createPasswordlessUser(
+            pool,
+            { name, email: profile.email, picture: null },
+            req.body?.organization
+          );
+          await appleAuth.insertLink(pool, userId, profile);
+          status = 201;
+        }
+      } catch (err) {
+        if (!isDuplicate(err)) throw err;
+        return res
+          .status(409)
+          .json({ error: "Sign-in was already in progress. Try again." });
+      }
+    }
+
+    const user = await loadSessionUser(pool, userId);
+    if (!user) return res.status(401).json({ error: "Invalid credentials" });
+    return res
+      .status(status)
+      .json({ ...sessionResponse(user), created: status === 201 });
   })
 );
 

@@ -89,8 +89,14 @@ function cut() {
   return Buffer.from([GS, 0x56, 0x00]);
 }
 
-function buildKitchenTicket(order, items) {
-  const parts = [init(), align(1), doubleSize(true), bold(true)];
+/**
+ * @param {object} order
+ * @param {object[]} items
+ * @param {{ banner?: string }} [opts] - `banner` prints bold above the headline,
+ *   e.g. "*** CHANGED ***" on the ticket of an edited order.
+ */
+function buildKitchenTicket(order, items, { banner } = {}) {
+  const parts = [init(), align(1)];
 
   // Running height of what we've pushed so far, so the trailing feed can pad a
   // short ticket up to MIN_TICKET_MM. Wrapped long lines are undercounted here,
@@ -100,6 +106,13 @@ function buildKitchenTicket(order, items) {
     parts.push(text(line));
     lines += tall ? 2 : 1;
   };
+
+  if (banner) {
+    parts.push(bold(true));
+    write(banner);
+    parts.push(bold(false));
+  }
+  parts.push(doubleSize(true), bold(true));
 
   write(ticketLabel(order), true);
   parts.push(doubleSize(false), bold(false), align(0));

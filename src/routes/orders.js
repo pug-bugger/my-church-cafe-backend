@@ -91,7 +91,8 @@ async function enrichItemsWithOptions(pool, items) {
   const withPrice = await hasOptionPriceColumn(pool);
   try {
     const [rows] = await pool.query(
-      `SELECT id, order_item_id, option_definition_name, option_value_name
+      `SELECT id, order_item_id, drink_option_definition_id,
+              option_definition_name, option_value_name
               ${withPrice ? ", extra_price" : ""}
        FROM order_item_options
        WHERE order_item_id IN (?)
@@ -113,6 +114,9 @@ async function enrichItemsWithOptions(pool, items) {
     if (!byItem.has(o.order_item_id)) byItem.set(o.order_item_id, []);
     byItem.get(o.order_item_id).push({
       id: o.id,
+      // Which question this answers — what lets a client reopen the line in
+      // the terminal with the same answers when the order is edited.
+      option_definition_id: o.drink_option_definition_id ?? null,
       option_definition_name: o.option_definition_name,
       option_value_name: o.option_value_name,
       // What this option added to the line when the order was placed — not what
@@ -337,6 +341,83 @@ async function persistOptionsForNewOrder(conn, newOrderId, normalizedItems) {
   }
 }
 
+/**
+ * The order lines a client sent, in one shape. Accepts every spelling the
+ * clients have used over time (`productId`, `product_id`, `product.id`, …).
+ */
+function normalizeOrderItems(items) {
+  return items.map((item) => {
+    const quantity = Math.max(1, Number(item.quantity || 1));
+    const productId =
+      item.product_id ??
+      item.productId ??
+      item.product?.id ??
+      (typeof item.product === "number" ? item.product : null);
+    const rawOpts =
+      item.selectedOptions ?? item.selected_options ?? item.options ?? {};
+    const selectedOptions =
+      rawOpts && typeof rawOpts === "object" && !Array.isArray(rawOpts)
+        ? rawOpts
+        : {};
+    const comment = typeof item.comment === "string" ? item.comment.trim() : null;
+    return {
+      quantity,
+      productId,
+      selectedOptions,
+      comment: comment || null,
+    };
+  });
+}
+
+/**
+ * Set each line's `unitPrice` from the product's base price plus the option
+ * surcharges `attachOptionPricing` already worked out, and return the total.
+ * `order_items.price` is the *unit* rate including those surcharges, which is
+ * what keeps the recalculation on item removal and the reports' unit/line
+ * columns correct. Throws 400 on a product that does not exist.
+ */
+async function priceOrderLines(conn, normalizedItems) {
+  const productIds = normalizedItems
+    .map((it) => it.productId)
+    .filter((id) => Number.isFinite(Number(id)));
+  if (productIds.length !== normalizedItems.length) {
+    throw Object.assign(new Error("Invalid product"), { status: 400 });
+  }
+  const [productRows] = await conn.query(
+    "SELECT id, base_price FROM products WHERE id IN (?)",
+    [productIds],
+  );
+  const basePriceById = new Map(
+    productRows.map((row) => [row.id, Number(row.base_price || 0)]),
+  );
+  let total = 0;
+  for (const it of normalizedItems) {
+    const basePrice = basePriceById.get(Number(it.productId));
+    if (basePrice === undefined) {
+      throw Object.assign(new Error("Invalid product"), { status: 400 });
+    }
+    it.unitPrice = basePrice + (it.surcharge ?? 0);
+    total += it.unitPrice * it.quantity;
+  }
+  return total;
+}
+
+/** Write priced lines (and their options) under an order. */
+async function insertOrderLines(conn, orderId, normalizedItems) {
+  const orderItemValues = normalizedItems.map((it) => [
+    orderId,
+    it.productId,
+    it.quantity,
+    it.unitPrice,
+    it.comment,
+  ]);
+  await conn.query(
+    "INSERT INTO order_items (order_id, product_id, quantity, price, comment) VALUES ?",
+    [orderItemValues],
+  );
+  await persistOptionsForNewOrder(conn, orderId, normalizedItems);
+}
+
 const attachOrderItems = async (pool, orders) => {
   if (!orders.length) return orders;
   const orderIds = orders.map((order) => order.id);
@@ -413,80 +494,17 @@ router.post("/", async (req, res, next) => {
     const created = await withTransaction(async (conn) => {
       const productColumn = await getOrderItemProductColumn(conn);
 
-      const normalizedItems = items.map((item) => {
-        const quantity = Math.max(1, Number(item.quantity || 1));
-        const productId =
-          item.product_id ??
-          item.productId ??
-          item.product?.id ??
-          (typeof item.product === "number" ? item.product : null);
-        const rawOpts =
-          item.selectedOptions ?? item.selected_options ?? item.options ?? {};
-        const selectedOptions =
-          rawOpts &&
-          typeof rawOpts === "object" &&
-          !Array.isArray(rawOpts)
-            ? rawOpts
-            : {};
-        const comment = typeof item.comment === "string" ? item.comment.trim() : null;
-        return {
-          quantity,
-          productId,
-          selectedOptions,
-          comment: comment || null,
-        };
-      });
+      const normalizedItems = normalizeOrderItems(items);
 
       // Price the options before any money is worked out: the surcharges are
       // part of the line rate, not something added afterwards.
       await attachOptionPricing(conn, normalizedItems);
 
       if (productColumn === "product_id") {
-        const productIds = normalizedItems
-          .map((it) => it.productId)
-          .filter((id) => Number.isFinite(Number(id)));
-        if (productIds.length !== normalizedItems.length) {
-          throw Object.assign(new Error("Invalid product"), { status: 400 });
-        }
-        const [productRows] = await conn.query(
-          "SELECT id, base_price FROM products WHERE id IN (?)",
-          [productIds],
-        );
-
-        const basePriceById = new Map(
-          productRows.map((row) => [row.id, Number(row.base_price || 0)]),
-        );
-        // Calculate total. `order_items.price` is the *unit* rate including the
-        // surcharges chosen for that line, which is what keeps the recalculation
-        // on item removal (below) and the reports' unit/line columns correct.
-        let total = 0;
-        for (const it of normalizedItems) {
-          const basePrice = basePriceById.get(it.productId);
-          if (basePrice === undefined) {
-            throw Object.assign(new Error("Invalid product"), { status: 400 });
-          }
-          it.unitPrice = basePrice + (it.surcharge ?? 0);
-          total += it.unitPrice * it.quantity;
-        }
-
+        const total = await priceOrderLines(conn, normalizedItems);
         const [orderRes] = await insertOrder(conn, total);
-
         const newOrderId = orderRes.insertId;
-
-        const orderItemValues = normalizedItems.map((it) => [
-          newOrderId,
-          it.productId,
-          it.quantity,
-          it.unitPrice,
-          it.comment,
-        ]);
-        await conn.query(
-          "INSERT INTO order_items (order_id, product_id, quantity, price, comment) VALUES ?",
-          [orderItemValues],
-        );
-
-        await persistOptionsForNewOrder(conn, newOrderId, normalizedItems);
-
+        await insertOrderLines(conn, newOrderId, normalizedItems);
         return { id: newOrderId, total };
       }
 
@@ -586,25 +604,8 @@ router.post("/", async (req, res, next) => {
     }
 
     // Best-effort kitchen ticket print — must never fail order creation.
-    try {
-      const pool = getPool();
-      // With the day's number: the ticket always leads with it.
-      const [orderRows] = await pool.query(
-        `SELECT o.*, ${orderNumberSubquery} FROM orders o WHERE o.id = ?`,
-        [created.id],
-      );
-      const [orderWithItems] = await attachOrderItems(pool, orderRows);
-      if (orderWithItems) {
-        await attachCheckboxDefinitions(pool, orderWithItems.items);
-        const printerClient = req.app.get("printerClient");
-        const ticket = buildKitchenTicket(orderWithItems, orderWithItems.items);
-        const sent = await printerClient?.print(ticket);
-        if (!sent) {
-          io?.to("staff").emit("printer:unavailable", { orderId: created.id });
-        }
-      }
-    } catch (printErr) {
-      console.error("Kitchen ticket print failed:", printErr);
+    const sent = await printKitchenTicket(req, created.id);
+    if (!sent) {
       io?.to("staff").emit("printer:unavailable", { orderId: created.id });
     }
 
@@ -613,6 +614,33 @@ router.post("/", async (req, res, next) => {
     return next(err);
   }
 });
+
+/**
+ * Print one order's kitchen ticket on the backend's own network printer.
+ * Best-effort: resolves false — never rejects — when it could not be printed.
+ * `banner` is a line over the headline, e.g. for a changed order.
+ */
+async function printKitchenTicket(req, orderId, { banner } = {}) {
+  try {
+    const pool = getPool();
+    // With the day's number: the ticket always leads with it.
+    const [orderRows] = await pool.query(
+      `SELECT o.*, ${orderNumberSubquery} FROM orders o WHERE o.id = ?`,
+      [orderId],
+    );
+    const [orderWithItems] = await attachOrderItems(pool, orderRows);
+    if (!orderWithItems) return false;
+    await attachCheckboxDefinitions(pool, orderWithItems.items);
+    const printerClient = req.app.get("printerClient");
+    const ticket = buildKitchenTicket(orderWithItems, orderWithItems.items, {
+      banner,
+    });
+    return Boolean(await printerClient?.print(ticket));
+  } catch (printErr) {
+    console.error("Kitchen ticket print failed:", printErr);
+    return false;
+  }
+}
 
 // Order number: 1-based index per calendar day (resets each day)
 const orderNumberSubquery = `(SELECT COUNT(*) FROM orders o2
@@ -847,6 +875,111 @@ router.delete(
       return next(err);
     }
   },
+);
+
+/** Statuses in which an order is still in the queue, and so can be changed. */
+const EDITABLE_STATUSES = new Set(["pending", "preparing"]);
+
+/**
+ * Staff: replace an order that is still in the queue — its lines, note and
+ * customer name — with what the terminal now holds.
+ *
+ * Takes the same body as `POST /` (`{ order: { order_items, comment,
+ * customer_name } }`) and prices it the same way, so an edited order is billed
+ * exactly as if it had been taken like that. The order keeps its id, its day's
+ * number, its time and the customer it is for: the queue position and the
+ * number on the cup do not change. Once the barista has marked it ready it can
+ * no longer be edited (409).
+ *
+ * The lines are replaced wholesale rather than diffed: `order_items` carries
+ * nothing a client could want preserved, and a diff would have to re-derive
+ * every surcharge anyway.
+ */
+router.put(
+  "/:id",
+  requireRole("admin", "personal"),
+  asyncHandler(async (req, res) => {
+    const orderId = Number(req.params.id);
+    if (!Number.isFinite(orderId)) {
+      return res.status(400).json({ error: "Invalid order id" });
+    }
+    const orderPayload = req.body?.order ?? req.body ?? {};
+    const items = orderPayload.order_items ?? orderPayload.items ?? [];
+    if (!Array.isArray(items) || items.length === 0) {
+      return res
+        .status(400)
+        .json({ error: "order without items is not allowed" });
+    }
+    const comment =
+      typeof orderPayload.comment === "string"
+        ? orderPayload.comment.trim() || null
+        : null;
+    const customerName =
+      typeof orderPayload.customer_name === "string"
+        ? orderPayload.customer_name.trim() || null
+        : null;
+
+    const pool = getPool();
+    if ((await getOrderItemProductColumn(pool)) !== "product_id") {
+      return res
+        .status(503)
+        .json({ error: "Editing orders needs the order_items.product_id column" });
+    }
+
+    const result = await withTransaction(async (conn) => {
+      // Locked, so the barista marking it ready and this edit cannot interleave.
+      const [orders] = await conn.query(
+        "SELECT * FROM orders WHERE id = ? FOR UPDATE",
+        [orderId],
+      );
+      if (!orders.length) {
+        throw Object.assign(new Error("Order not found"), { status: 404 });
+      }
+      const order = orders[0];
+      if (!EDITABLE_STATUSES.has(order.status)) {
+        throw Object.assign(
+          new Error("Only orders still in the queue can be edited"),
+          { status: 409 },
+        );
+      }
+
+      const normalizedItems = normalizeOrderItems(items);
+      await attachOptionPricing(conn, normalizedItems);
+      const total = await priceOrderLines(conn, normalizedItems);
+
+      // order_item_options go with their lines (ON DELETE CASCADE).
+      await conn.query("DELETE FROM order_items WHERE order_id = ?", [orderId]);
+      await insertOrderLines(conn, orderId, normalizedItems);
+      await conn.query(
+        "UPDATE orders SET total = ?, comment = ?, customer_name = ? WHERE id = ?",
+        [total, comment, customerName, orderId],
+      );
+      return { order, total };
+    });
+
+    const { order, total } = result;
+    const io = req.app.get("io");
+    emitOrderEvent(io, [order.user_id, order.customer_user_id], "order:updated", {
+      id: orderId,
+      userId: Number(order.user_id),
+      total,
+      status: order.status,
+      // Tells the print agent to put a fresh "changed" ticket on the bar.
+      edited: true,
+    });
+
+    // A newly typed name becomes a suggestion, as on a new order.
+    if (customerName && customerName !== order.customer_name) {
+      void rememberCustomerName(pool, req.user.organization_id, customerName);
+    }
+
+    // The bar works from the paper ticket, so the change has to reach it on
+    // paper too. Best-effort, and not reported: in production the print agent
+    // prints it from the `order:updated` event above.
+    void printKitchenTicket(req, orderId, { banner: "*** CHANGED ***" });
+
+    return res.json({ id: orderId, total, status: order.status });
+  }),
 );
 
 // Admin: update status

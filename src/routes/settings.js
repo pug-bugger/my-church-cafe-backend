@@ -8,6 +8,11 @@ const {
   saveTicketSettings,
   parseTicketSettings,
 } = require("../lib/ticketSettings");
+const {
+  readServiceSettings,
+  saveServiceSettings,
+  parseServiceSettings,
+} = require("../lib/serviceSettings");
 
 const router = express.Router();
 
@@ -109,6 +114,37 @@ router.put(
     }
     // Open queues re-read their orders, whose lines carry `ready_to_serve`.
     emitProductEvent(req.app.get("io"), "product:updated", { ticket: true });
+    res.json(saved);
+  }),
+);
+
+// Staff: closing-reminder times and how long a ready order waits before it
+// counts as picked up; see src/lib/serviceSettings.js.
+router.get(
+  "/service",
+  authMiddleware,
+  requireRole("admin", "personal"),
+  asyncHandler(async (_req, res) => {
+    res.json(await readServiceSettings(getPool()));
+  }),
+);
+
+// Admin: replace them. Body: { closingReminders: ["09:50"], autoCompleteMinutes }.
+router.put(
+  "/service",
+  authMiddleware,
+  requireRole("admin"),
+  asyncHandler(async (req, res) => {
+    const settings = parseServiceSettings(req.body);
+    let saved;
+    try {
+      saved = await saveServiceSettings(getPool(), settings);
+    } catch (err) {
+      if (err.status !== 503) throw err;
+      return res.status(503).json({ error: err.message });
+    }
+    // Terminals re-read the times every ten minutes and on coming back to the
+    // foreground, and the pickup sweep reads them each tick — no event needed.
     res.json(saved);
   }),
 );

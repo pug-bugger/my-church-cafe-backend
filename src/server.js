@@ -8,6 +8,7 @@ const { verifyJwt } = require("./utils/jwt");
 const { port, nodeEnv, corsOrigin, uploadMaxImageMB } = require("./config/env");
 const { appName, appVersion } = require("./config/version");
 const printerClient = require("./lib/printerClient");
+const pickupSweep = require("./lib/pickupSweep");
 const authRoutes = require("./routes/auth");
 const userRoutes = require("./routes/users");
 const categoryRoutes = require("./routes/categories");
@@ -34,6 +35,10 @@ app.set("io", io);
 // req.app.get("printerClient"); polls the printer for reachability.
 printerClient.init();
 app.set("printerClient", printerClient);
+
+// Ready orders count as picked up on their own after the service settings'
+// `autoCompleteMinutes`, so the counter never has to mark it.
+pickupSweep.start(io);
 
 // Socket auth via JWT: send `auth: { token }` or `Authorization: Bearer <token>`
 io.use((socket, next) => {

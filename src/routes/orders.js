@@ -11,6 +11,7 @@ const { emitOrderEvent } = require("../utils/orderEvents");
 const { customerCardsEnabled, findUserByCard } = require("../lib/customerCard");
 const { notifyUser } = require("../lib/pushClient");
 const { rememberCustomerName } = require("../lib/customerNames");
+const pickupSweep = require("../lib/pickupSweep");
 const { hasOptionTranslations } = require("../utils/drinkOptionsForProducts");
 
 const router = express.Router();
@@ -1032,6 +1033,10 @@ router.put(
         status,
         req.params.id,
       ]);
+      // Starts (or stops) the wait after which a ready order counts as
+      // picked up on its own — see src/lib/pickupSweep.js.
+      if (status === "ready") pickupSweep.markReady(order.id);
+      else pickupSweep.forget(order.id);
 
       // Realtime event
       const io = req.app.get("io");

@@ -76,4 +76,24 @@ async function rememberCustomerName(pool, organizationId, raw) {
   }
 }
 
-module.exports = { searchCustomerNames, rememberCustomerName };
+/**
+ * Drop a name from the suggestions — a misspelling, or a test entry. Matches
+ * through the column's collation, so the spelling sent need not match case or
+ * accents exactly. Resolves to whether a row went; false before the migration.
+ */
+async function forgetCustomerName(pool, organizationId, raw) {
+  const name = cleanName(raw);
+  if (!name) return false;
+  try {
+    const [result] = await pool.query(
+      "DELETE FROM customer_name_suggestions WHERE organization_id = ? AND name = ?",
+      [orgKey(organizationId), name],
+    );
+    return result.affectedRows > 0;
+  } catch (err) {
+    if (isMissingTable(err)) return false;
+    throw err;
+  }
+}
+
+module.exports = { searchCustomerNames, rememberCustomerName, forgetCustomerName };

@@ -77,6 +77,16 @@ function doubleSize(on) {
   return Buffer.from([GS, 0x21, on ? 0x11 : 0x00]);
 }
 
+/** Double height, normal width: stands out without halving the line length. */
+function doubleHeight(on) {
+  return Buffer.from([GS, 0x21, on ? 0x01 : 0x00]);
+}
+
+/** White on black. A printer without it prints the text plainly. */
+function reverse(on) {
+  return Buffer.from([GS, 0x42, on ? 1 : 0]);
+}
+
 function text(line = "") {
   return Buffer.from(`${line}\n`, "utf8");
 }
@@ -90,12 +100,36 @@ function cut() {
 }
 
 /**
+ * Split an order's lines into what the barista makes and what is handed over
+ * as it is (`item.ready_to_serve`, set by the backend from the ticket
+ * settings). With `readyItems: "skip"` the ready lines are left off.
+ */
+function ticketSections(items, readyItems = "separate") {
+  const make = [];
+  const ready = [];
+  for (const item of items ?? []) (item.ready_to_serve ? ready : make).push(item);
+  return { make, ready: readyItems === "skip" ? [] : ready };
+}
+
+/**
+ * Whether a new order needs a ticket at all: not when every line is ready to
+ * serve and those are skipped. An order with no lines still prints, as before.
+ */
+function hasAnythingToPrint(items, readyItems = "separate") {
+  if (!items?.length) return true;
+  const { make, ready } = ticketSections(items, readyItems);
+  return make.length > 0 || ready.length > 0;
+}
+
+/**
  * @param {object} order
  * @param {object[]} items
- * @param {{ banner?: string }} [opts] - `banner` prints bold above the headline,
- *   e.g. "*** CHANGED ***" on the ticket of an edited order.
+ * @param {{ banner?: string, readyItems?: "separate" | "skip" }} [opts]
+ *   `banner` prints bold above the headline, e.g. "*** CHANGED ***" on the
+ *   ticket of an edited order. `readyItems` is the ticket setting: ready-to-
+ *   serve lines under their own heading ("separate") or left off ("skip").
  */
-function buildKitchenTicket(order, items, { banner } = {}) {
+function buildKitchenTicket(order, items, { banner, readyItems = "separate" } = {}) {
   const parts = [init(), align(1)];
 
   // Running height of what we've pushed so far, so the trailing feed can pad a
@@ -106,6 +140,23 @@ function buildKitchenTicket(order, items, { banner } = {}) {
     parts.push(text(line));
     lines += tall ? 2 : 1;
   };
+  const heading = (label) => {
+    parts.push(bold(true), reverse(true));
+    write(` ${label} `);
+    parts.push(reverse(false), bold(false));
+  };
+  const details = (item) => {
+    const options = Array.isArray(item.product_item_options)
+      ? item.product_item_options
+      : [];
+    const checkboxes = Array.isArray(item.checkbox_options)
+      ? item.checkbox_options
+      : [];
+    const checkboxNames = new Set(checkboxes.map((c) => c.name));
+    for (const line of optionLines(options, checkboxNames)) write(line);
+    if (item.comment) write(`   note: ${item.comment}`);
+  };
+  const itemLine = (item) => `${item.quantity ?? 1}x ${item.product_item_name ?? "Item"}`;
 
   if (banner) {
     parts.push(bold(true));
@@ -121,33 +172,40 @@ function buildKitchenTicket(order, items, { banner } = {}) {
   write(createdAt.toLocaleString());
   write(DIVIDER);
 
-  for (const item of items ?? []) {
-    const qty = item.quantity ?? 1;
-    const name = item.product_item_name ?? "Item";
+  const { make, ready } = ticketSections(items, readyItems);
+
+  // What the barista makes leads, tall and bold, so it reads at a glance from
+  // the pass. The heading only appears when there is a second section to tell
+  // it apart from, and is replaced by "Nothing to make" when there is nothing.
+  if (ready.length && make.length) heading("TO MAKE");
+  if (!make.length && (items ?? []).length) {
     parts.push(bold(true));
-    write(`${qty}x ${name}`);
+    write("Nothing to make");
     parts.push(bold(false));
+  }
+  for (const item of make) {
+    parts.push(doubleHeight(true), bold(true));
+    write(itemLine(item), true);
+    parts.push(doubleHeight(false), bold(false));
+    details(item);
+  }
 
-    const options = Array.isArray(item.product_item_options)
-      ? item.product_item_options
-      : [];
-    const checkboxes = Array.isArray(item.checkbox_options)
-      ? item.checkbox_options
-      : [];
-    const checkboxNames = new Set(checkboxes.map((c) => c.name));
-
-    for (const line of optionLines(options, checkboxNames)) {
-      write(line);
-    }
-
-    if (item.comment) {
-      write(`   note: ${item.comment}`);
+  // Handed over as it is: listed so the order can be checked off, but plain
+  // and below everything that takes work.
+  if (ready.length) {
+    write("");
+    heading("READY - JUST HAND OVER");
+    for (const item of ready) {
+      write(itemLine(item));
+      details(item);
     }
   }
 
   write(DIVIDER);
   if (order.comment) {
+    parts.push(bold(true));
     write(`Order note: ${order.comment}`);
+    parts.push(bold(false));
   }
 
   // One trailing feed covers both rules: always clear the cutter, and stretch a
@@ -169,5 +227,7 @@ module.exports = {
   text,
   feed,
   cut,
+  ticketSections,
+  hasAnythingToPrint,
   buildKitchenTicket,
 };

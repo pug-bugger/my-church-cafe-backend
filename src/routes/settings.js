@@ -3,6 +3,11 @@ const { getPool } = require("../config/db");
 const { authMiddleware, requireRole } = require("../middleware/auth");
 const { emitProductEvent } = require("../utils/productEvents");
 const { asyncHandler } = require("../utils/asyncHandler");
+const {
+  readTicketSettings,
+  saveTicketSettings,
+  parseTicketSettings,
+} = require("../lib/ticketSettings");
 
 const router = express.Router();
 
@@ -72,6 +77,39 @@ router.put(
     // rides along with it instead of needing an event of its own.
     emitProductEvent(req.app.get("io"), "product:updated", { menuNote: true });
     res.json({ note });
+  }),
+);
+
+// Staff: what the kitchen ticket prints. The print agent (an admin or personal
+// account) reads it before every ticket; see src/lib/ticketSettings.js.
+router.get(
+  "/ticket",
+  authMiddleware,
+  requireRole("admin", "personal"),
+  asyncHandler(async (_req, res) => {
+    res.json(await readTicketSettings(getPool()));
+  }),
+);
+
+// Admin: replace the ticket settings. Body: { readyItems, categoryIds, productIds }.
+router.put(
+  "/ticket",
+  authMiddleware,
+  requireRole("admin"),
+  asyncHandler(async (req, res) => {
+    const settings = parseTicketSettings(req.body);
+    let saved;
+    try {
+      saved = await saveTicketSettings(getPool(), settings);
+    } catch (err) {
+      // Answered here: the global handler hides 5xx messages in production,
+      // and this one tells the admin exactly what to run.
+      if (err.status !== 503) throw err;
+      return res.status(503).json({ error: err.message });
+    }
+    // Open queues re-read their orders, whose lines carry `ready_to_serve`.
+    emitProductEvent(req.app.get("io"), "product:updated", { ticket: true });
+    res.json(saved);
   }),
 );
 

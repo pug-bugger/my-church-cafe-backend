@@ -1,7 +1,11 @@
 const express = require("express");
 const { getPool, withTransaction } = require("../config/db");
 const { authMiddleware, requireRole } = require("../middleware/auth");
-const { buildKitchenTicket } = require("../lib/escpos");
+const { buildKitchenTicket, hasAnythingToPrint } = require("../lib/escpos");
+const {
+  readTicketSettings,
+  markReadyToServe,
+} = require("../lib/ticketSettings");
 const { asyncHandler } = require("../utils/asyncHandler");
 const { emitOrderEvent } = require("../utils/orderEvents");
 const { customerCardsEnabled, findUserByCard } = require("../lib/customerCard");
@@ -424,7 +428,8 @@ const attachOrderItems = async (pool, orders) => {
   const [items] = await pool.query(
     `SELECT oi.id, oi.order_id, oi.product_id, oi.quantity, oi.price, oi.comment,
                   p.name AS product_item_name,
-                  COALESCE(parent_cat.name, cat.name) AS category_name
+                  COALESCE(parent_cat.name, cat.name) AS category_name,
+                  p.category_id, cat.parent_id AS parent_category_id
            FROM order_items oi
            LEFT JOIN products p ON oi.product_id = p.id
            LEFT JOIN categories cat ON p.category_id = cat.id
@@ -433,6 +438,7 @@ const attachOrderItems = async (pool, orders) => {
     [orderIds],
   );
   await enrichItemsWithOptions(pool, items);
+  markReadyToServe(items, await readTicketSettings(pool));
   const itemsByOrder = new Map();
   for (const item of items) {
     if (!itemsByOrder.has(item.order_id)) itemsByOrder.set(item.order_id, []);
@@ -619,8 +625,13 @@ router.post("/", async (req, res, next) => {
  * Print one order's kitchen ticket on the backend's own network printer.
  * Best-effort: resolves false — never rejects — when it could not be printed.
  * `banner` is a line over the headline, e.g. for a changed order.
+ *
+ * Resolves true without printing when the ticket settings leave nothing for
+ * the barista (every line ready to serve, and those are skipped) — there is
+ * nothing to write down by hand either. An edit always prints (`always`): the
+ * first ticket may still be on the bar and has to be replaced.
  */
-async function printKitchenTicket(req, orderId, { banner } = {}) {
+async function printKitchenTicket(req, orderId, { banner, always = false } = {}) {
   try {
     const pool = getPool();
     // With the day's number: the ticket always leads with it.
@@ -630,10 +641,15 @@ async function printKitchenTicket(req, orderId, { banner } = {}) {
     );
     const [orderWithItems] = await attachOrderItems(pool, orderRows);
     if (!orderWithItems) return false;
+    const { readyItems } = await readTicketSettings(pool);
+    if (!always && !hasAnythingToPrint(orderWithItems.items, readyItems)) {
+      return true;
+    }
     await attachCheckboxDefinitions(pool, orderWithItems.items);
     const printerClient = req.app.get("printerClient");
     const ticket = buildKitchenTicket(orderWithItems, orderWithItems.items, {
       banner,
+      readyItems,
     });
     return Boolean(await printerClient?.print(ticket));
   } catch (printErr) {
@@ -716,8 +732,10 @@ router.get("/:id", async (req, res, next) => {
     const [items] =
       productColumn === "product_id"
         ? await pool.query(
-            `SELECT oi.id, oi.order_id, oi.quantity, oi.price, oi.comment, p.name AS product_item_name,
-                    COALESCE(parent_cat.name, cat.name) AS category_name
+            `SELECT oi.id, oi.order_id, oi.product_id, oi.quantity, oi.price, oi.comment,
+                    p.name AS product_item_name,
+                    COALESCE(parent_cat.name, cat.name) AS category_name,
+                    p.category_id, cat.parent_id AS parent_category_id
              FROM order_items oi LEFT JOIN products p ON oi.product_id = p.id
              LEFT JOIN categories cat ON p.category_id = cat.id
              LEFT JOIN categories parent_cat ON cat.parent_id = parent_cat.id
@@ -732,6 +750,7 @@ router.get("/:id", async (req, res, next) => {
             [order.id],
           );
     await enrichItemsWithOptions(pool, items);
+    markReadyToServe(items, await readTicketSettings(pool));
     return res.json({ ...order, items });
   } catch (err) {
     return next(err);
@@ -976,7 +995,10 @@ router.put(
     // The bar works from the paper ticket, so the change has to reach it on
     // paper too. Best-effort, and not reported: in production the print agent
     // prints it from the `order:updated` event above.
-    void printKitchenTicket(req, orderId, { banner: "*** CHANGED ***" });
+    void printKitchenTicket(req, orderId, {
+      banner: "*** CHANGED ***",
+      always: true,
+    });
 
     return res.json({ id: orderId, total, status: order.status });
   }),
